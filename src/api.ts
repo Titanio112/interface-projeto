@@ -1,7 +1,39 @@
 import type { Batch, OcrJob, PageEdits, ProcessResult, TranslateResult } from "./types";
 
-// URL do backend, definida no build (VITE_API_URL). Vazia = mesma origem.
-const API_URL = import.meta.env.VITE_API_URL ?? "";
+// URL do backend: o "apiUrl" do config.json ao lado do site (deploy no S3, em que o endereço da EC2 muda a cada
+// religada) ou, sem ele, a do build (VITE_API_URL). Vazia = mesma origem. Lido uma vez só.
+const BUILD_API_URL = import.meta.env.VITE_API_URL ?? "";
+let apiUrl: Promise<string> | undefined;
+function baseUrl(): Promise<string> {
+  apiUrl ??= fetch(`${import.meta.env.BASE_URL}config.json`, { cache: "no-store" })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((c) => (typeof c?.apiUrl === "string" ? c.apiUrl.replace(/\/$/, "") : BUILD_API_URL))
+    .catch(() => BUILD_API_URL); // servidor de casa: o nginx devolve o index.html (não é JSON)
+  return apiUrl;
+}
+
+// Senha da API quando o site está em outra origem (S3): o nginx responde 401 e o site pede usuário e senha uma
+// vez por aba (sessionStorage). No servidor de casa o navegador já mandou a senha da página e isso não aparece.
+const AUTH_KEY = "transcritor-senha";
+function withAuth(init: RequestInit): RequestInit {
+  const auth = sessionStorage.getItem(AUTH_KEY);
+  return auth ? { ...init, headers: { ...(init.headers as Record<string, string>), Authorization: auth } } : init;
+}
+function askPassword(): boolean {
+  const user = window.prompt("Usuário do Transcritor:");
+  const pass = user === null ? null : window.prompt("Senha do Transcritor:");
+  if (user === null || pass === null) return false;
+  const bytes = new TextEncoder().encode(`${user}:${pass}`);
+  sessionStorage.setItem(AUTH_KEY, `Basic ${btoa(String.fromCharCode(...bytes))}`);
+  return true;
+}
+// fetch com a URL do backend e a senha; no 401, pede a senha e tenta de novo (até 3 vezes).
+async function apiFetch(path: string, init: RequestInit): Promise<Response> {
+  const url = `${await baseUrl()}${path}`;
+  let res = await fetch(url, withAuth(init));
+  for (let i = 0; res.status === 401 && i < 3 && askPassword(); i++) res = await fetch(url, withAuth(init));
+  return res;
+}
 
 export const TRANSLATION_UNAVAILABLE = "Tradução indisponível agora; a transcrição foi mantida.";
 
@@ -11,7 +43,7 @@ export const UNEXPECTED_RESPONSE = "Resposta inesperada do servidor. Tente de no
 async function send(path: string, init: RequestInit, fallback: string, valid: (data: any) => boolean) {
   let res: Response;
   try {
-    res = await fetch(`${API_URL}${path}`, init);
+    res = await apiFetch(path, init);
   } catch (e) {
     if (init.signal?.aborted) throw e;
     throw new Error("Não foi possível conectar ao servidor. Tente de novo.");
@@ -190,7 +222,7 @@ export async function exportBatch(
 ): Promise<Blob> {
   let res: Response;
   try {
-    res = await fetch(`${API_URL}/batches/${id}/export?format=${format}&version=${version}`, {
+    res = await apiFetch(`/batches/${id}/export?format=${format}&version=${version}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ pages: edits }),
